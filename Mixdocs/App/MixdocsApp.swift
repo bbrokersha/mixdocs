@@ -6,11 +6,13 @@ struct MixdocsApp: App {
     @State private var state: AppState
 
     init() {
+        var selfTesting = false
         #if DEBUG
-        _ = SelfTest.runIfRequested()
+        TonePlayer.runIfRequested() // helper process for the routing self-test; never returns
+        selfTesting = SelfTest.runIfRequested() || RoutingSelfTest.runIfRequested()
         #endif
         FontRegistry.registerBundledFonts()
-        let state = AppState()
+        let state = AppState(passive: selfTesting)
         _state = State(initialValue: state)
         MenuBarController.state = state
         Hotkeys.register()

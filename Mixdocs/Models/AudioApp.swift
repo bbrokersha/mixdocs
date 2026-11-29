@@ -16,6 +16,8 @@ final class AudioApp: Identifiable {
     var level: Float = 0
 
     @ObservationIgnored var target = TapTarget()
+    /// UIDs of the devices the app outputs to (empty = unknown → default output).
+    @ObservationIgnored var outputDeviceUIDs: [String] = []
     @ObservationIgnored var lastActive = Date.distantPast
 
     init(identity: AppIdentity, volume: Float, muted: Bool) {

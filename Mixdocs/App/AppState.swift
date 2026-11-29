@@ -67,7 +67,11 @@ final class AppState {
     }
 
     /// Whether taps may be created (permission granted, or not queryable — then the system prompts).
-    var canProcess: Bool { permission.status == .authorized || !permission.canQuery }
+    var canProcess: Bool { !isPassive && (permission.status == .authorized || !permission.canQuery) }
+
+    /// A passive state never creates taps (used while a debug self-test drives the audio engine
+    /// itself, so the user's saved per-app volumes don't interfere with measurements).
+    @ObservationIgnored let isPassive: Bool
 
     @ObservationIgnored private let monitor = AudioProcessMonitor()
     @ObservationIgnored private let engine = TapEngine()
@@ -90,7 +94,8 @@ final class AppState {
         static let mouseModifier = "mouseModifier"
     }
 
-    init() {
+    init(passive: Bool = false) {
+        isPassive = passive
         let defaults = UserDefaults.standard
         allowBoost = defaults.bool(forKey: Keys.allowBoost)
         themeID = defaults.string(forKey: Keys.theme) ?? Theme.glass.id
@@ -104,6 +109,10 @@ final class AppState {
             guard let self else { return }
             self.lastError = String(describing: error)
             self.permission.refresh()
+        }
+        engine.onDefaultDeviceChange = { [weak self] in
+            // Apps following the default device switch over a moment later; look quickly.
+            self?.monitor.burstPoll()
         }
         engine.onTapStarted = { [weak self] in
             guard let self else { return }
@@ -151,8 +160,8 @@ final class AppState {
 
     private func applyToEngine(_ app: AudioApp) {
         guard canProcess else { return }
-        engine.update(key: app.id, target: app.target, isPlaying: app.isPlaying,
-                      volume: min(app.volume, maxVolume), muted: app.muted)
+        engine.update(key: app.id, target: app.target, deviceUIDs: app.outputDeviceUIDs,
+                      isPlaying: app.isPlaying, volume: min(app.volume, maxVolume), muted: app.muted)
     }
 
     private func updateEngineMode() {
@@ -210,6 +219,10 @@ final class AppState {
                 }
             }
             app.target = TapTarget(bundleIDs: bundleIDs, processObjects: objects)
+            // Where the app plays: devices of its playing processes (or of any process, while idle).
+            let playingDevices = group.processes.filter(\.isRunningOutput).flatMap(\.outputDevices)
+            let devices = playingDevices.isEmpty ? group.processes.flatMap(\.outputDevices) : playingDevices
+            app.outputDeviceUIDs = Array(Set(devices)).compactMap { try? CoreAudioSystem.deviceUID($0) }.sorted()
             if app.isPlaying != group.playing { app.isPlaying = group.playing }
             if group.playing { app.lastActive = now }
             applyToEngine(app)

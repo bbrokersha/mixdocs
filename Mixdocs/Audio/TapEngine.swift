@@ -4,36 +4,64 @@ import OSLog
 
 private let log = Logger(subsystem: "io.github.bbrokersha.Mixdocs", category: "TapEngine")
 
-/// Owns one `ProcessTap` per app and keeps them on the current default output device.
+/// Owns the `ProcessTap`s of every app and keeps them on the devices the apps actually use.
 ///
-/// Per app the engine picks one of three states:
+/// Per app the engine picks one of three modes:
 /// - **process** — the app isn't at unity (≠100% or muted): its output is muted and re-rendered
 ///   with gain. Kept while the app's processes exist, so playback never starts unprocessed.
 /// - **meter** — app at unity, mixer open and app playing: an unmuted tap that only measures
 ///   the level for the VU meter. The app's audio is not touched.
 /// - **none** — the app plays untouched; costs nothing.
+///
+/// Routing: the processed audio is played on the device the app itself outputs to
+/// (`kAudioProcessPropertyDevices`), falling back to the default output device. An app that
+/// plays to several devices at once gets one device-filtered tap per device.
+///
+/// Taps are rebuilt (make-before-break) when an app moves to another device, when a device's
+/// sample rate or stream layout changes, when a device disappears, and when a tap's own format
+/// changes.
 @MainActor
 final class TapEngine {
     private struct Entry {
         let control: TapControl
         var target = TapTarget()
+        /// UIDs of devices the app outputs to; empty = follow the default output device.
+        var deviceUIDs: [String] = []
         var isPlaying = false
-        var tap: ProcessTap?
+        var mode: ProcessTap.Mode?
+        /// Running taps keyed by output device UID.
+        var taps: [String: ProcessTap] = [:]
         var releaseTask: Task<Void, Never>?
     }
 
     private var entries: [String: Entry] = [:]
-    private(set) var outputDeviceID: AudioDeviceID = .unknown
-    private(set) var outputDeviceUID: String = ""
+    private(set) var defaultDeviceUID: String = ""
     private var defaultDeviceListener: PropertyListener?
-    private var aliveListener: PropertyListener?
+    /// Listeners on every device that currently hosts a tap.
+    private var deviceListeners: [String: [PropertyListener]] = [:]
+    private var deviceRebuildTasks: [String: Task<Void, Never>] = [:]
+    /// Rate and output channel count of each device when its listeners were installed, so only
+    /// real changes trigger rebuilds (creating aggregates can fire spurious notifications).
+    private var deviceSnapshots: [String: DeviceSnapshot] = [:]
+
+    private struct DeviceSnapshot: Equatable {
+        var sampleRate: Float64
+        var outputChannels: Int
+
+        init(_ id: AudioDeviceID) {
+            sampleRate = CoreAudioSystem.nominalSampleRate(id)
+            outputChannels = OutputDeviceManager.outputChannelCount(id)
+        }
+    }
 
     /// Called with errors from tap creation (e.g. permission denied).
     var onError: ((Error) -> Void)?
     /// Called after a tap started successfully.
     var onTapStarted: (() -> Void)?
+    /// Called when the default output device changes (apps move to it a moment later).
+    var onDefaultDeviceChange: (() -> Void)?
 
-    /// How long an app must stay at unity before its processing tap is torn down.
+    /// How long an app must stay at unity before its processing taps are torn down.
     var unityReleaseDelay: Duration = .seconds(3)
 
     /// While true, playing apps at unity get meter-only taps (VU meters in the open mixer).
@@ -45,12 +73,12 @@ final class TapEngine {
     }
 
     init() {
-        refreshOutputDevice()
+        defaultDeviceUID = Self.currentDefaultUID()
         defaultDeviceListener = try? PropertyListener(
             object: .system,
             address: AudioObjectPropertyAddress(kAudioHardwarePropertyDefaultOutputDevice)
         ) { [weak self] in
-            Task { @MainActor in self?.handleOutputDeviceChange() }
+            Task { @MainActor in self?.handleDefaultDeviceChange() }
         }
     }
 
@@ -63,12 +91,13 @@ final class TapEngine {
         return entry.control
     }
 
-    /// Updates what an app consists of and how loud it should be; creates/tears down taps as needed.
-    func update(key: String, target: TapTarget, isPlaying: Bool, volume: Float, muted: Bool) {
+    /// Updates what an app consists of, where it plays and how loud it should be.
+    func update(key: String, target: TapTarget, deviceUIDs: [String], isPlaying: Bool, volume: Float, muted: Bool) {
         let control = control(for: key)
         control.volume = volume
         control.muted = muted
         entries[key]?.target = target
+        entries[key]?.deviceUIDs = Array(Set(deviceUIDs)).sorted()
         entries[key]?.isPlaying = isPlaying
         reconcile(key: key)
     }
@@ -77,17 +106,32 @@ final class TapEngine {
     func remove(key: String) {
         guard let entry = entries.removeValue(forKey: key) else { return }
         entry.releaseTask?.cancel()
-        entry.tap?.invalidate()
+        entry.taps.values.forEach { $0.invalidate() }
+        refreshDeviceListeners()
     }
 
     func stopAll() {
         for key in Array(entries.keys) { remove(key: key) }
     }
 
+    #if DEBUG
+    /// Output device UIDs of an app's running taps (diagnostics / self-test).
+    func debugTapDevices(key: String) -> [String] { entries[key]?.taps.keys.sorted() ?? [] }
+    func debugTapIdentity(key: String) -> [ObjectIdentifier] { entries[key]?.taps.values.map(ObjectIdentifier.init) ?? [] }
+    private(set) var debugDeviceRebuilds = 0
+    #endif
+
     // MARK: - State machine
 
+    /// Devices the app's taps should play on.
+    private func resolvedDevices(_ entry: Entry) -> [String] {
+        let alive = entry.deviceUIDs.filter { CoreAudioSystem.isAlive(CoreAudioSystem.deviceID(forUID: $0)) }
+        if !alive.isEmpty { return alive }
+        return defaultDeviceUID.isEmpty ? [] : [defaultDeviceUID]
+    }
+
     private func desiredMode(_ entry: Entry) -> ProcessTap.Mode? {
-        guard !entry.target.isEmpty, !outputDeviceUID.isEmpty else { return nil }
+        guard !entry.target.isEmpty else { return nil }
         let atUnity = !entry.control.muted && abs(entry.control.volume - 1) < 0.001
         if !atUnity { return .process }
         return isMetering && entry.isPlaying ? .meter : nil
@@ -96,10 +140,9 @@ final class TapEngine {
     private func reconcile(key: String) {
         guard let entry = entries[key] else { return }
         let desired = desiredMode(entry)
-        let current = entry.tap?.mode
 
         // Leaving processing for unity: wait a bit, the user may still be dragging the slider.
-        if current == .process, desired != .process {
+        if entry.mode == .process, desired != .process {
             if entry.releaseTask == nil {
                 let delay = unityReleaseDelay
                 entries[key]?.releaseTask = Task { [weak self] in
@@ -109,95 +152,168 @@ final class TapEngine {
                     self.releaseProcessing(key: key)
                 }
             }
-            if entry.tap?.target != entry.target { rebuild(key: key, mode: .process) }
+            sync(key: key, mode: .process)
             return
         }
         entries[key]?.releaseTask?.cancel()
         entries[key]?.releaseTask = nil
 
-        switch desired {
-        case nil:
-            if let tap = entry.tap {
-                entries[key]?.tap = nil
-                tap.invalidate()
-            }
-        case .some(let mode):
-            if current != mode || entry.tap?.target != entry.target || entry.tap?.outputDeviceUID != outputDeviceUID {
-                rebuild(key: key, mode: mode)
-            }
+        if let desired {
+            sync(key: key, mode: desired)
+        } else {
+            teardown(key: key)
         }
     }
 
     private func releaseProcessing(key: String) {
-        guard let entry = entries[key], entry.tap?.mode == .process else { return }
-        let desired = desiredMode(entry)
-        if desired == .process { return }
-        if desired == .meter {
-            rebuild(key: key, mode: .meter)
-        } else {
+        guard let entry = entries[key], entry.mode == .process else { return }
+        switch desiredMode(entry) {
+        case .process: return
+        case .meter: sync(key: key, mode: .meter)
+        case nil:
             // At unity the processed signal equals the original, so swapping back is seamless.
-            entries[key]?.tap = nil
-            entry.tap?.invalidate()
+            teardown(key: key)
         }
     }
 
-    /// Make-before-break: start the new tap first, then retire the old one.
-    private func rebuild(key: String, mode: ProcessTap.Mode) {
-        guard var entry = entries[key], !entry.target.isEmpty, !outputDeviceUID.isEmpty else { return }
-        let old = entry.tap
-        // Cross-fade only between two processing taps; when taking over from the untouched app,
-        // start at unity gain so the switch is inaudible.
-        let crossFade = old?.mode == .process && mode == .process
-        let new = ProcessTap(target: entry.target,
-                             mode: mode,
-                             outputDeviceUID: outputDeviceUID,
-                             control: entry.control,
-                             fadeIn: crossFade,
-                             initialGain: crossFade ? entry.control.targetGain : 1,
-                             label: key)
-        do {
-            try new.start()
-        } catch {
-            log.error("Tap start failed for \(key): \(String(describing: error))")
-            onError?(error)
-            return
-        }
-        entry.tap = new
-        entries[key] = entry
-        onTapStarted?()
+    private func teardown(key: String) {
+        guard let entry = entries[key], !entry.taps.isEmpty || entry.mode != nil else { return }
+        entries[key]?.taps = [:]
+        entries[key]?.mode = nil
+        entry.taps.values.forEach { $0.invalidate() }
+        refreshDeviceListeners()
+    }
 
-        guard let old else { return }
-        if crossFade {
-            Task {
-                await old.fadeOut()
-                old.invalidate()
+    /// Makes the app's taps match `mode` and its resolved devices. Make-before-break: new taps
+    /// start first, then taps that are no longer needed fade out (processing) or stop.
+    private func sync(key: String, mode: ProcessTap.Mode, forceRebuild devices: Set<String> = []) {
+        guard var entry = entries[key] else { return }
+        let wanted = resolvedDevices(entry)
+        let multi = wanted.count > 1
+        let modeChanged = entry.mode != mode
+        var retired: [ProcessTap] = []
+        var newTaps: [String: ProcessTap] = [:]
+
+        for uid in wanted {
+            if let existing = entry.taps[uid], !modeChanged, !devices.contains(uid),
+               existing.target == entry.target, existing.filtersByDevice == multi, existing.isRunning {
+                newTaps[uid] = existing
+                continue
             }
-        } else {
-            old.invalidate()
+            let old = entry.taps[uid]
+            // Cross-fade only from a processing tap to a processing tap; when taking over from
+            // the untouched app, start at unity gain so the switch is inaudible.
+            let crossFade = (old?.mode == .process || (entry.mode == .process && !entry.taps.isEmpty)) && mode == .process
+            let tap = ProcessTap(target: entry.target, mode: mode, outputDeviceUID: uid,
+                                 filtersByDevice: multi, control: entry.control,
+                                 fadeIn: crossFade, initialGain: crossFade ? entry.control.targetGain : 1,
+                                 label: key)
+            tap.onFormatChange = { [weak self] in
+                Task { @MainActor in self?.rebuild(key: key, device: uid, reason: "tap format changed") }
+            }
+            do {
+                try tap.start()
+                newTaps[uid] = tap
+                onTapStarted?()
+            } catch {
+                log.error("Tap start failed for \(key) on \(uid): \(String(describing: error))")
+                onError?(error)
+                if let old { newTaps[uid] = old } // keep what we had rather than going silent
+            }
+        }
+        for (uid, tap) in entry.taps where newTaps[uid] !== tap {
+            retired.append(tap)
+        }
+
+        entry.taps = newTaps
+        entry.mode = newTaps.isEmpty ? nil : mode
+        entries[key] = entry
+        refreshDeviceListeners()
+
+        for tap in retired {
+            if tap.mode == .process && mode == .process {
+                Task {
+                    await tap.fadeOut()
+                    tap.invalidate()
+                }
+            } else {
+                tap.invalidate()
+            }
         }
     }
 
-    // MARK: - Output device
-
-    private func refreshOutputDevice() {
-        outputDeviceID = (try? CoreAudioSystem.defaultOutputDevice()) ?? .unknown
-        outputDeviceUID = outputDeviceID.isValid ? ((try? CoreAudioSystem.deviceUID(outputDeviceID)) ?? "") : ""
-        aliveListener = outputDeviceID.isValid ? try? PropertyListener(
-            object: outputDeviceID,
-            address: AudioObjectPropertyAddress(kAudioDevicePropertyDeviceIsAlive)
-        ) { [weak self] in
-            Task { @MainActor in self?.handleOutputDeviceChange() }
-        } : nil
+    private func rebuild(key: String, device uid: String, reason: String) {
+        guard let entry = entries[key], let mode = entry.mode, entry.taps[uid] != nil else { return }
+        log.info("Rebuilding \(key) on \(uid): \(reason)")
+        sync(key: key, mode: mode, forceRebuild: [uid])
     }
 
-    private func handleOutputDeviceChange() {
-        let previous = outputDeviceUID
-        refreshOutputDevice()
-        guard outputDeviceUID != previous else { return }
-        log.info("Output device changed: \(previous) -> \(self.outputDeviceUID)")
-        for key in entries.keys {
-            guard let mode = entries[key]?.tap?.mode else { reconcile(key: key); continue }
-            rebuild(key: key, mode: mode)
+    // MARK: - Devices
+
+    private static func currentDefaultUID() -> String {
+        guard let id = try? CoreAudioSystem.defaultOutputDevice(), id.isValid else { return "" }
+        return (try? CoreAudioSystem.deviceUID(id)) ?? ""
+    }
+
+    private func handleDefaultDeviceChange() {
+        let previous = defaultDeviceUID
+        defaultDeviceUID = Self.currentDefaultUID()
+        guard defaultDeviceUID != previous else { return }
+        log.info("Default output changed: \(previous) -> \(self.defaultDeviceUID)")
+        onDefaultDeviceChange?()
+        for key in entries.keys { reconcile(key: key) }
+    }
+
+    /// Keeps sample-rate / layout / alive listeners on exactly the devices hosting taps.
+    private func refreshDeviceListeners() {
+        let inUse = Set(entries.values.flatMap { $0.taps.keys })
+        for uid in deviceListeners.keys where !inUse.contains(uid) {
+            deviceListeners.removeValue(forKey: uid)
+            deviceSnapshots.removeValue(forKey: uid)
+        }
+        for uid in inUse where deviceListeners[uid] == nil {
+            let id = CoreAudioSystem.deviceID(forUID: uid)
+            guard id.isValid else { continue }
+            let handler: @Sendable () -> Void = { [weak self] in
+                Task { @MainActor in self?.deviceChanged(uid: uid) }
+            }
+            let addresses = [
+                AudioObjectPropertyAddress(kAudioDevicePropertyNominalSampleRate),
+                AudioObjectPropertyAddress(kAudioDevicePropertyDeviceIsAlive),
+                AudioObjectPropertyAddress(kAudioDevicePropertyStreamConfiguration, kAudioDevicePropertyScopeOutput),
+            ]
+            deviceListeners[uid] = addresses.compactMap { try? PropertyListener(object: id, address: $0, handler: handler) }
+            deviceSnapshots[uid] = DeviceSnapshot(id)
+        }
+    }
+
+    /// A device's rate / layout / presence changed: rebuild every tap on it once things settle.
+    private func deviceChanged(uid: String) {
+        deviceRebuildTasks[uid]?.cancel()
+        deviceRebuildTasks[uid] = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(150)) // coalesce bursts of notifications
+            guard !Task.isCancelled, let self else { return }
+            self.deviceRebuildTasks[uid] = nil
+            let id = CoreAudioSystem.deviceID(forUID: uid)
+            let alive = CoreAudioSystem.isAlive(id)
+            if alive {
+                let now = DeviceSnapshot(id)
+                guard now != self.deviceSnapshots[uid] else { return } // nothing that matters changed
+                self.deviceSnapshots[uid] = now
+            }
+            log.info("Device \(uid) changed (alive: \(alive), rate: \(CoreAudioSystem.nominalSampleRate(id)))")
+            #if DEBUG
+            self.debugDeviceRebuilds += 1
+            #endif
+            for (key, entry) in self.entries where entry.taps[uid] != nil {
+                if alive {
+                    self.rebuild(key: key, device: uid, reason: "device format changed")
+                } else {
+                    // Device is gone: re-resolve (falls back to the default output).
+                    self.deviceListeners.removeValue(forKey: uid)
+                    if let mode = entry.mode { self.sync(key: key, mode: mode, forceRebuild: [uid]) }
+                }
+            }
         }
     }
 }

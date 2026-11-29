@@ -110,6 +110,27 @@ enum CoreAudioSystem {
         (try? id.readString(AudioObjectPropertyAddress(kAudioObjectPropertyName))) ?? "Unknown device"
     }
 
+    /// Device ID for a UID, or `.unknown` if no such device exists (anymore).
+    static func deviceID(forUID uid: String) -> AudioDeviceID {
+        var address = AudioObjectPropertyAddress(kAudioHardwarePropertyTranslateUIDToDevice)
+        var cfUID = uid as CFString
+        var result = AudioDeviceID.unknown
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let status = withUnsafeMutablePointer(to: &cfUID) { ptr in
+            AudioObjectGetPropertyData(.system, &address, UInt32(MemoryLayout<CFString>.size), ptr, &size, &result)
+        }
+        return status == noErr ? result : .unknown
+    }
+
+    static func isAlive(_ id: AudioDeviceID) -> Bool {
+        guard id.isValid else { return false }
+        return ((try? id.read(AudioObjectPropertyAddress(kAudioDevicePropertyDeviceIsAlive), default: UInt32(0))) ?? 0) != 0
+    }
+
+    static func nominalSampleRate(_ id: AudioDeviceID) -> Float64 {
+        (try? id.read(AudioObjectPropertyAddress(kAudioDevicePropertyNominalSampleRate), default: Float64(0))) ?? 0
+    }
+
     static func processObjects() throws -> [AudioObjectID] {
         try AudioObjectID.system.readArray(AudioObjectPropertyAddress(kAudioHardwarePropertyProcessObjectList),
                                            of: AudioObjectID.self)
@@ -135,6 +156,12 @@ extension AudioObjectID {
 
     var processBundleID: String {
         (try? readString(AudioObjectPropertyAddress(kAudioProcessPropertyBundleID))) ?? ""
+    }
+
+    /// Devices the process currently uses for output (the physical devices, sorted).
+    var processOutputDevices: [AudioDeviceID] {
+        let address = AudioObjectPropertyAddress(kAudioProcessPropertyDevices, kAudioObjectPropertyScopeOutput)
+        return ((try? readArray(address, of: AudioDeviceID.self)) ?? []).filter { $0.isValid }.sorted()
     }
 
     var processIsRunningOutput: Bool {

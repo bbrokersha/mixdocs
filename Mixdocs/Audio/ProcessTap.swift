@@ -28,6 +28,11 @@ final class ProcessTap: @unchecked Sendable {
     let target: TapTarget
     let mode: Mode
     let outputDeviceUID: String
+    /// When an app plays to several devices at once, each tap only captures the app's audio for
+    /// its own device. `false` captures everything the app plays (single-device case).
+    let filtersByDevice: Bool
+    /// Called (on the main queue) when the tap's format changes; the tap must be rebuilt.
+    var onFormatChange: (@Sendable () -> Void)?
     let control: TapControl
     let renderState: RenderState
 
@@ -37,6 +42,7 @@ final class ProcessTap: @unchecked Sendable {
     private let ioQueue: DispatchQueue
     private(set) var isRunning = false
     private let tapUUID = UUID()
+    private var formatListener: PropertyListener?
 
     /// - Parameters:
     ///   - fadeIn: ramp in over ~25 ms (used when cross-fading from another processing tap).
@@ -45,6 +51,7 @@ final class ProcessTap: @unchecked Sendable {
     init(target: TapTarget,
          mode: Mode = .process,
          outputDeviceUID: String,
+         filtersByDevice: Bool = false,
          control: TapControl,
          fadeIn: Bool,
          initialGain: Float = 1,
@@ -52,6 +59,7 @@ final class ProcessTap: @unchecked Sendable {
         self.target = target
         self.mode = mode
         self.outputDeviceUID = outputDeviceUID
+        self.filtersByDevice = filtersByDevice
         self.control = control
         self.renderState = RenderState(startFadedIn: !fadeIn, initialGain: initialGain, meterOnly: mode == .meter)
         self.ioQueue = DispatchQueue(label: "mixdocs.io.\(label)", qos: .userInteractive)
@@ -68,6 +76,16 @@ final class ProcessTap: @unchecked Sendable {
             }
             try createAggregate()
             try startIO()
+            let initial = tapFormat
+            formatListener = try? PropertyListener(
+                object: tapID, address: AudioObjectPropertyAddress(kAudioTapPropertyFormat)
+            ) { [weak self] in
+                // Only a real change of rate / channel count requires a rebuild.
+                guard let self, let now = self.tapFormat else { return }
+                if now.mSampleRate != initial?.mSampleRate || now.mChannelsPerFrame != initial?.mChannelsPerFrame {
+                    self.onFormatChange?()
+                }
+            }
             isRunning = true
         } catch {
             invalidate()
@@ -82,6 +100,8 @@ final class ProcessTap: @unchecked Sendable {
     }
 
     func invalidate() {
+        formatListener?.cancel()
+        formatListener = nil
         if aggregateID.isValid {
             if let ioProcID {
                 AudioDeviceStop(aggregateID, ioProcID)
@@ -105,6 +125,9 @@ final class ProcessTap: @unchecked Sendable {
         if !target.bundleIDs.isEmpty {
             description.bundleIDs = target.bundleIDs
             description.isProcessRestoreEnabled = true
+        }
+        if filtersByDevice {
+            description.deviceUID = outputDeviceUID
         }
         description.uuid = tapUUID
         description.name = "Mixdocs tap"

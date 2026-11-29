@@ -10,11 +10,15 @@ struct AudioProcessInfo: Hashable, Sendable {
     let pid: pid_t
     let bundleID: String
     let isRunningOutput: Bool
+    /// Devices the process is sending output to (empty when idle).
+    let outputDevices: [AudioDeviceID]
 }
 
 /// Tracks which processes exist in Core Audio and which of them are producing output.
 ///
 /// - Process list changes come from a `kAudioHardwarePropertyProcessObjectList` listener.
+/// - Each process' output devices (`kAudioProcessPropertyDevices`) are tracked too, so taps can
+///   play on the device the app actually uses (not just the system default).
 /// - `kAudioProcessPropertyIsRunningOutput` change notifications are **not delivered** reliably
 ///   (on macOS 26/27 a listener registers fine but never fires), and a new process usually
 ///   appears in the list *before* it starts output. So output state is also polled: a few quick
@@ -67,7 +71,8 @@ final class AudioProcessMonitor {
             guard pid > 0, pid != ownPID else { continue }
             let bundleID = previous[object]?.bundleID ?? object.processBundleID
             result.append(AudioProcessInfo(objectID: object, pid: pid, bundleID: bundleID,
-                                           isRunningOutput: object.processIsRunningOutput))
+                                           isRunningOutput: object.processIsRunningOutput,
+                                           outputDevices: object.processOutputDevices))
         }
         publish(result)
     }
@@ -80,15 +85,23 @@ final class AudioProcessMonitor {
         onChange?()
     }
 
-    /// Cheap check: only re-read `IsRunningOutput` of known processes.
+    /// Cheap check: only re-read output state and output devices of known processes.
     private func pollOutputState() {
         var changed = false
         let updated = processes.map { p -> AudioProcessInfo in
             let running = p.objectID.processIsRunningOutput
-            if running != p.isRunningOutput { changed = true }
-            return AudioProcessInfo(objectID: p.objectID, pid: p.pid, bundleID: p.bundleID, isRunningOutput: running)
+            let devices = p.objectID.processOutputDevices
+            if running != p.isRunningOutput || devices != p.outputDevices { changed = true }
+            return AudioProcessInfo(objectID: p.objectID, pid: p.pid, bundleID: p.bundleID,
+                                    isRunningOutput: running, outputDevices: devices)
         }
         if changed { publish(updated) }
+    }
+
+    /// Re-check quickly a few times, e.g. right after the default output device changed
+    /// (apps move to the new device a moment later).
+    func burstPoll() {
+        processListChanged()
     }
 
     private func processListChanged() {

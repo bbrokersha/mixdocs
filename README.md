@@ -139,7 +139,8 @@ flowchart LR
 - **Only when needed.** A processing tap exists only while an app isn't at 100% or is muted. At 100% the app plays untouched. While the mixer is open, apps at 100% get a lightweight *meter-only* tap that drives the VU meter and outputs nothing.
 - **Follows helpers.** On macOS 26+ taps target apps **by bundle ID** with process restore, so helpers that restart (browser tabs, Electron renderers) stay covered.
 - **Real-time safe.** The IOProc does no locking and no allocation. The UI talks to it through atomics, and gain changes are ramped to avoid zipper noise.
-- **Seamless device switching.** When the default output changes, the new tap starts on the new device first, then the old one fades out over ~25 ms. Make-before-break, no gap.
+- **Plays where the app plays.** Processed audio goes to the device the app itself outputs to (`kAudioProcessPropertyDevices`), so an app set to a specific output (e.g. Discord → speakers while the system uses headphones) stays there. Apps playing to several devices at once get one device-filtered tap per device.
+- **Survives device changes.** When an app moves to another device, the system default changes, a device's sample rate or channel layout changes (e.g. AirPods switching to the headset profile), or a device disappears, the affected taps are rebuilt make-before-break with a ~25 ms cross-fade.
 - **Detection.** Playing apps are found via `kAudioHardwarePropertyProcessObjectList` plus polling of `kAudioProcessPropertyIsRunningOutput`, because change notifications for the latter aren't delivered reliably.
 
 <details>
@@ -175,6 +176,7 @@ Debug builds accept a few launch arguments:
 | `--selftest <out.json>` | Plays a tone, routes it through a tap at several gains and measures the real output (expects −6 / −12 / +6 dB, silence when muted). |
 | `--preview-window [--theme pixel]` | Shows the mixer in a regular window. |
 | `--snapshot <out.png>` | With `--preview-window`, renders the window to a PNG. |
+| `--selftest-routing <out.json> [deviceUID] [secondUID]` | Plays a tone on a non-default device from a helper process and checks the tap follows it: correct device, exact gain, rebuild after a sample-rate change (temporarily switches the device's rate and restores it), and following the app to `secondUID`. |
 | `--ui-test <out.txt>` | Exercises toggling the mixer and opening Settings. |
 
 </details>

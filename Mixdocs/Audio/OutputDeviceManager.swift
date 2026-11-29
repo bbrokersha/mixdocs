@@ -145,7 +145,7 @@ final class OutputDeviceManager {
         return OutputDevice(id: id, uid: uid, name: CoreAudioSystem.deviceName(id), transport: transport)
     }
 
-    static func outputChannelCount(_ id: AudioDeviceID) -> Int {
+    nonisolated static func outputChannelCount(_ id: AudioDeviceID) -> Int {
         var address = AudioObjectPropertyAddress(kAudioDevicePropertyStreamConfiguration, kAudioDevicePropertyScopeOutput)
         var size: UInt32 = 0
         guard AudioObjectGetPropertyDataSize(id, &address, 0, nil, &size) == noErr, size > 0 else { return 0 }
